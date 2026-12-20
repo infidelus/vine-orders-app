@@ -117,6 +117,34 @@
                 <!-- Date ordered -->
                 <p>Date Ordered: {{ order['date_ordered'] | datetimeformat(0) }}</p>
 
+                <!-- Delivery (Amazon checks items have been delivered before they're reviewed) -->
+                <p id="delivery-display">
+                    Delivered:
+                    {% if order['awaiting_delivery'] %}
+                        <span class="not-delivered">Not yet</span>
+                    {% elif order['date_delivered'] %}
+                        {{ order['date_delivered'] | datetimeformat }}
+                    {% else %}
+                        Yes (date not recorded)
+                    {% endif %}
+                    <button type="button" class="small-button" onclick="toggleDeliveryEdit(true)">
+                        {% if order['awaiting_delivery'] %}Mark as Delivered{% elif order['date_delivered'] %}Change{% else %}Add Date{% endif %}
+                    </button>
+                </p>
+                <form id="delivery-form" class="delivery-form" method="POST"
+                      action="{{ url_for('mark_delivered', order_id=order['id']) }}" style="display: none;">
+                    <label for="date_delivered">Date delivered:</label>
+                    <input type="date" id="date_delivered" name="date_delivered"
+                           value="{{ order['date_delivered'] or today }}"
+                           min="{{ order['date_ordered'] }}" max="{{ today }}" required>
+                    <button type="submit" class="small-button">Save</button>
+                    {% if not order['awaiting_delivery'] %}
+                        <button type="submit" class="cancel-button" formnovalidate
+                                formaction="{{ url_for('mark_not_delivered', order_id=order['id']) }}">Not Delivered Yet</button>
+                    {% endif %}
+                    <button type="button" class="cancel-button" onclick="toggleDeliveryEdit(false)">Cancel</button>
+                </form>
+
                 <p id="review-due-date" style="{% if order['review_date'] %}display: none;{% endif %}"
                    class="{% if review_due_status == 'overdue' %}due-text-overdue{% elif review_due_status == 'due_soon' %}due-text-soon{% endif %}">
                     Review Due Date: {{ review_due_date }}
@@ -232,6 +260,12 @@
                 // Prevent selecting a review date earlier than the order date
                 document.getElementById('review_date').setAttribute('min', '{{ order["date_ordered"] }}');
 
+                // Show or hide the delivery date form
+                function toggleDeliveryEdit(isEditing) {
+                    document.getElementById('delivery-display').style.display = isEditing ? 'none' : 'block';
+                    document.getElementById('delivery-form').style.display = isEditing ? 'block' : 'none';
+                }
+
                 // Show or hide the ways of adding a picture
                 function togglePictureEdit(isEditing) {
                     document.getElementById('picture-edit-section').style.display = isEditing ? 'block' : 'none';
@@ -296,6 +330,16 @@
                 </div>
 
                 <div id="review-edit-section" style="display: none;">
+                    {% if order['awaiting_delivery'] %}
+                        <!-- Amazon checks that items have arrived before they're reviewed -->
+                        <div class="find-status find-status-warning delivery-warning">
+                            <strong>This item isn't marked as delivered.</strong>
+                            {% if new_vine_rules %}Amazon now checks{% else %}From {{ new_rules_start }}, Amazon checks{% endif %}
+                            that items have been delivered before you review them: a review submitted before delivery
+                            gets a warning, and a second one closes your Vine account for good. Wait until the item
+                            shows as delivered on Amazon's Vine Orders page before submitting your review there.
+                        </div>
+                    {% endif %}
                     <form id="review-form">
                         <textarea id="review-editor" name="review">{{ order['review'] or '' }}</textarea>
                         <button type="submit" class="small-button">Save Review</button> <!-- Applied small-button styling -->
@@ -413,6 +457,14 @@
             // Handle form submission for review using AJAX to avoid page reload
             document.getElementById('review-form').addEventListener('submit', function(e) {
                 e.preventDefault();
+                {% if order['awaiting_delivery'] %}
+                // Saving a review here records it as reviewed today, so check first
+                if (!confirm("This item isn't marked as delivered yet.\n\n" +
+                             "Save the review anyway? Make sure the item shows as delivered on Amazon " +
+                             "before you submit the review there.")) {
+                    return;
+                }
+                {% endif %}
                 const reviewContent = simplemde.value();  // Get review content from the editor
             
                 fetch("{{ url_for('update_review', order_id=order['id']) }}", {

@@ -41,6 +41,9 @@ function saveReviewPeriod() {
                     let reviewPercentageElement = document.querySelector('.stat-box p[data-type="review_percentage"]');
                     reviewPercentageElement.innerText = `${data.review_percentage}%`;
                     reviewPercentageElement.style.color = data.review_percentage_color;
+                    // The line explaining how the figure compares with Amazon's rules
+                    const statusElement = document.querySelector('.stat-box [data-type="review_status"]');
+                    if (statusElement) statusElement.innerText = data.review_status;
                 })
                 .catch(error => console.error("Error fetching updated stats:", error));
 

@@ -59,7 +59,7 @@
                 </div>
             </div>
 
-            <!-- Review reminders (each box links to the matching list of orders) -->
+            <!-- Review reminders and deliveries (each box links to the matching list of orders) -->
             <div class="stat-row">
                 <a class="stat-box stat-link {% if reviews_overdue %}stat-alert{% endif %}" href="{{ url_for('orders', filter='overdue') }}">
                     <h3>Reviews Overdue</h3>
@@ -69,33 +69,57 @@
                     <h3>Reviews Due in the Next {{ due_soon_days }} Days</h3>
                     <p>{{ reviews_due_soon }}</p>
                 </a>
+                <a class="stat-box stat-link" href="{{ url_for('orders', filter='awaiting_delivery') }}">
+                    <h3>Awaiting Delivery</h3>
+                    <p>{{ awaiting_delivery }}</p>
+                </a>
             </div>
 
-            <!-- New Current Review Period Section -->
+            <!-- Evaluation period: a rolling 180 days from 6 January 2027, a fixed period before that -->
             <div class="stat-row">
                 <div class="stat-box review-period">
-                    <h3>Current Review Period:</h3>
-                    <span id="review-start">{{ review_start }}</span> to 
-                    <span id="review-end">{{ review_end }}</span>
-                    <button class="edit-button small-button" onclick="editReviewPeriod()">Edit</button>
+                    {% if period_rolling %}
+                        <h3>Evaluation Period:</h3>
+                        the last {{ rolling_days }} days ({{ review_start }} to {{ review_end }}),
+                        moving forward each day
+                    {% else %}
+                        <h3>Current Review Period:</h3>
+                        <span id="review-start">{{ review_start }}</span> to
+                        <span id="review-end">{{ review_end }}</span>
+                        <button class="edit-button small-button" onclick="editReviewPeriod()">Edit</button>
+                        <p class="rules-note">
+                            From {{ new_rules_start }}, Amazon uses a rolling {{ rolling_days }}-day evaluation
+                            period and the minimum review percentage rises from 60% to 80%. This section
+                            switches over by itself on that date.
+                        </p>
+                    {% endif %}
                 </div>
             </div>
 
-            <!-- Current Review Period Stats Section -->
+            <!-- Evaluation period figures -->
             <div class="stat-row">
                 <div class="stat-box">
-                    <h3>Items Ordered (Current Review Period)</h3>
+                    <h3>Items Ordered ({{ 'Last %d Days' % rolling_days if period_rolling else 'Current Review Period' }})</h3>
                     <p data-type="items_ordered">{{ items_ordered_review_period }}</p>
                 </div>
                 <div class="stat-box">
-                    <h3>Items Reviewed (Current Review Period)</h3>
+                    <h3>Items Reviewed ({{ 'Last %d Days' % rolling_days if period_rolling else 'Current Review Period' }})</h3>
                     <p data-type="items_reviewed">{{ items_reviewed_review_period }}</p>
                 </div>
                 <div class="stat-box">
-                    <h3>Review Percentage (Current Review Period)</h3>
+                    <h3>Review Percentage ({{ 'Last %d Days' % rolling_days if period_rolling else 'Current Review Period' }})</h3>
                     <p data-type="review_percentage" style="color: {{ review_percentage_color }};">
                         {{ review_percentage }}
                     </p>
+                    <small class="review-status" data-type="review_status">{{ review_status_text }}</small>
+                </div>
+                <div class="stat-box">
+                    <h3>Review Percentage (Last {{ recent_days }} Days)</h3>
+                    <p style="color: {{ recent_colour }};">{{ recent_percentage }}</p>
+                    <small class="review-status">
+                        {{ recent_reviewed }} reviews for {{ recent_ordered }} orders. Amazon's account
+                        warnings look at roughly the last 3 months, and need {{ minimum_percent }}% or more.
+                    </small>
                 </div>
             </div>
         </div>

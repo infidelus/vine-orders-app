@@ -86,9 +86,16 @@
                                 <td class="platform-column">{{ order['sale_platform'] }}</td>
                             {% else %}
                                 <td class="date-column">{{ order['date_ordered'] }}</td>
-                                <td class="date-column">{{ order['review_due'] or 'Reviewed' }}</td>
+                                <td class="date-column">
+                                    {{ order['review_due'] or 'Reviewed' }}
+                                    {% if order['awaiting_delivery'] %}<small class="not-delivered-note">Not delivered</small>{% endif %}
+                                </td>
                             {% endif %}
                             <td class="action-column">
+                                {% if filter == 'awaiting_delivery' %}
+                                    <button type="button" class="small-button delivered-button"
+                                            onclick="markDelivered({{ order['id'] }}, this)">Delivered</button>
+                                {% endif %}
                                 <a href="{{ url_for('view_order', order_id=order['id']) }}" class="small-button">
                                     View
                                 </a>
@@ -180,6 +187,40 @@
     <script src="{{ url_for('static', filename='js/script.js') }}"></script>
 
     <script>
+        // 'Delivered' button on the Awaiting Delivery tab: records today as the
+        // delivery date and takes the order off the list
+        async function markDelivered(orderId, button) {
+            button.disabled = true;
+            try {
+                const response = await fetch(`/orders/${orderId}/delivered`, {
+                    method: "POST",
+                    body: new URLSearchParams({ ajax: "1" }),
+                });
+                const data = await response.json();
+                if (!data.success) {
+                    alert("Couldn't mark it as delivered: " + data.error);
+                    button.disabled = false;
+                    return;
+                }
+                const row = button.closest("tr");
+                row.classList.add("row-done");
+                button.outerHTML = "<strong>Delivered ✓</strong>";
+                // Keep the counts at the top in step
+                const count = document.querySelector(".item-count");
+                const match = count && count.textContent.match(/(\d+)/);
+                if (match) count.textContent = `Total Items: ${Math.max(0, parseInt(match[1], 10) - 1)}`;
+                const badge = document.querySelector(".tab-badge-delivery");
+                if (badge) {
+                    const left = parseInt(badge.textContent, 10) - 1;
+                    if (left > 0) badge.textContent = left; else badge.remove();
+                }
+            } catch (error) {
+                console.error("Error:", error);
+                alert("Couldn't mark it as delivered - is the app still running?");
+                button.disabled = false;
+            }
+        }
+
         const searchInput = document.querySelector('.search-bar');
         let searchTimeout = null;
         let lastSubmittedValue = searchInput ? searchInput.value : '';

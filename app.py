@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.parse import urlparse, quote
 from bs4 import BeautifulSoup
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 import markdown
 import csv
 
@@ -29,10 +29,43 @@ DEFAULT_BACKUP_KEEP = 14
 # Vine items become legally yours six months after the review date
 OWNERSHIP_DAYS = 180
 
-# Vine asks for a review within 30 days of ordering, and the dashboard warns
-# about reviews falling due within the next DUE_SOON_DAYS days
+# Vine asks for a review within 30 days of receiving an item.  The due date is
+# worked out from the delivery date once an order is marked as delivered, or
+# from the order date until then.  The dashboard warns about reviews falling
+# due within the next DUE_SOON_DAYS days.
 REVIEW_DUE_DAYS = 30
 DUE_SOON_DAYS = 7
+
+# --- Amazon Vine's rules ---
+# From 6 January 2027 Amazon evaluates the most recent 180 days on a rolling
+# basis (instead of fixed review periods), raises the minimum percentage of
+# orders you must review from 60% to 80%, and checks that items have been
+# delivered before they are reviewed.  The app switches over by itself on
+# that date.
+VINE_2027_RULES_START = date(2027, 1, 6)
+ROLLING_PERIOD_DAYS = 180
+RECENT_PERIOD_DAYS = 90          # Amazon's account warnings look at roughly the last 3 months
+GOLD_MIN_ORDERS = 80
+GOLD_MIN_PERCENT = 90
+MIN_PERCENT_BEFORE_2027 = 60
+MIN_PERCENT_FROM_2027 = 80
+# When the delivery tracking was added, unreviewed orders from this many days
+# back were marked as awaiting delivery (anything older is assumed delivered)
+DELIVERY_TRACKING_LOOKBACK_DAYS = 14
+
+
+def vine_today():
+    """Today's date (a separate function so the tests can pretend it's another day)."""
+    return datetime.now().date()
+
+
+def new_vine_rules():
+    """True from 6 January 2027, when Amazon's new Vine rules start."""
+    return vine_today() >= VINE_2027_RULES_START
+
+
+def minimum_review_percent():
+    return MIN_PERCENT_FROM_2027 if new_vine_rules() else MIN_PERCENT_BEFORE_2027
 
 # Desktop browsers only.  Mobile user agents make Amazon serve a completely
 # different page layout, which the price and title look-ups below don't expect.
@@ -436,19 +469,21 @@ def get_db_connection():
     return conn
 
 
-def review_due_info(date_ordered, review_date):
+def review_due_info(date_ordered, review_date, date_delivered=None):
     """
     Work out when an unreviewed item's review is due and whether it's
-    'overdue', 'due_soon' or neither.  Returns (due_date, status), or
-    (None, None) once the item has been reviewed.
+    'overdue', 'due_soon' or neither.  The due date counts from the delivery
+    date if one has been recorded, otherwise from the order date.
+    Returns (due_date, status), or (None, None) once the item has been reviewed.
     """
-    if review_date or not date_ordered:
+    start = date_delivered or date_ordered
+    if review_date or not start:
         return None, None
     try:
-        due = datetime.strptime(date_ordered, '%Y-%m-%d').date() + timedelta(days=REVIEW_DUE_DAYS)
+        due = datetime.strptime(start, '%Y-%m-%d').date() + timedelta(days=REVIEW_DUE_DAYS)
     except ValueError:
         return None, None
-    today = datetime.now().date()
+    today = vine_today()
     if due < today:
         return due, 'overdue'
     if due <= today + timedelta(days=DUE_SOON_DAYS):
@@ -456,35 +491,86 @@ def review_due_info(date_ordered, review_date):
     return due, None
 
 
-def review_due_cutoffs():
-    """
-    The order dates that matter for reminders, as yyyy-mm-dd text:
-    anything ordered before 'overdue_before' is overdue, and anything ordered
-    from then up to 'due_soon_before' is due within DUE_SOON_DAYS.
-    """
-    today = datetime.now().date()
-    overdue_before = today - timedelta(days=REVIEW_DUE_DAYS)
-    due_soon_before = overdue_before + timedelta(days=DUE_SOON_DAYS)
-    return overdue_before.strftime('%Y-%m-%d'), due_soon_before.strftime('%Y-%m-%d')
+# The review due date in SQL: 30 days from the delivery date if recorded,
+# otherwise from the order date
+DUE_DATE_SQL = f"date(COALESCE(NULLIF(date_delivered, ''), date_ordered), '+{REVIEW_DUE_DAYS} days')"
+
+
+def review_due_conditions():
+    """SQL conditions (and their values) picking out overdue and due-soon reviews."""
+    today = vine_today()
+    overdue = (f"review_date IS NULL AND {DUE_DATE_SQL} < ?", [today.isoformat()])
+    due_soon = (f"review_date IS NULL AND {DUE_DATE_SQL} BETWEEN ? AND ?",
+                [today.isoformat(), (today + timedelta(days=DUE_SOON_DAYS)).isoformat()])
+    return overdue, due_soon
 
 
 def review_reminder_counts(cursor):
-    """Return (overdue, due_soon): how many unreviewed items fall into each."""
-    overdue_before, due_soon_before = review_due_cutoffs()
-    cursor.execute('SELECT COUNT(*) FROM orders WHERE review_date IS NULL AND date_ordered < ?',
-                   (overdue_before,))
-    overdue = cursor.fetchone()[0]
-    cursor.execute('''
-        SELECT COUNT(*) FROM orders
-        WHERE review_date IS NULL AND date_ordered >= ? AND date_ordered <= ?
-    ''', (overdue_before, due_soon_before))
-    due_soon = cursor.fetchone()[0]
-    return overdue, due_soon
+    """Return (overdue, due_soon, awaiting_delivery) counts."""
+    (overdue_sql, overdue_params), (due_soon_sql, due_soon_params) = review_due_conditions()
+    overdue = cursor.execute(f'SELECT COUNT(*) FROM orders WHERE {overdue_sql}', overdue_params).fetchone()[0]
+    due_soon = cursor.execute(f'SELECT COUNT(*) FROM orders WHERE {due_soon_sql}', due_soon_params).fetchone()[0]
+    awaiting = cursor.execute('SELECT COUNT(*) FROM orders WHERE awaiting_delivery = 1').fetchone()[0]
+    return overdue, due_soon, awaiting
+
+
+def review_stats(cursor, start, end):
+    """
+    Orders placed and reviews written between two yyyy-mm-dd dates
+    (inclusive), and the reviews as a percentage of the orders - the same
+    way Amazon describes its figure.  Reviews written in the period for
+    older orders can take it over 100%, so it's capped there.
+    """
+    ordered = cursor.execute('SELECT COUNT(*) FROM orders WHERE date_ordered BETWEEN ? AND ?',
+                             (start, end)).fetchone()[0]
+    reviewed = cursor.execute('SELECT COUNT(*) FROM orders WHERE review_date BETWEEN ? AND ?',
+                              (start, end)).fetchone()[0]
+    percent = min(100.0, reviewed / ordered * 100) if ordered else 0.0
+    return ordered, reviewed, percent
+
+
+def review_status(ordered, percent):
+    """
+    How the figures compare with Amazon's rules.  Returns (colour, text):
+    green for Gold, amber for above the minimum, red for below it.
+    """
+    minimum = minimum_review_percent()
+    if ordered == 0:
+        return 'inherit', "No orders in this period yet."
+    if ordered >= GOLD_MIN_ORDERS and percent >= GOLD_MIN_PERCENT:
+        return 'green', f"Meeting the Gold requirements ({GOLD_MIN_ORDERS}+ orders and {GOLD_MIN_PERCENT}%+ reviewed)."
+    if percent >= minimum:
+        needs = []
+        if ordered < GOLD_MIN_ORDERS:
+            needs.append(f"{GOLD_MIN_ORDERS - ordered} more order{'s' if GOLD_MIN_ORDERS - ordered != 1 else ''}")
+        if percent < GOLD_MIN_PERCENT:
+            needs.append(f"{GOLD_MIN_PERCENT}% reviewed")
+        return '#e67e22', f"Above the {minimum}% minimum. Gold needs {' and '.join(needs)}."
+    return 'red', f"Below the {minimum}% minimum - your account could be placed under review."
+
+
+def evaluation_window():
+    """
+    The evaluation period as (start, end, rolling), with yyyy-mm-dd dates.
+    From 6 January 2027 it's the most recent 180 days; before that it's the
+    fixed period entered on the dashboard.
+    """
+    today = vine_today()
+    if new_vine_rules():
+        start = today - timedelta(days=ROLLING_PERIOD_DAYS - 1)
+        return start.isoformat(), today.isoformat(), True
+    conn = get_db_connection()
+    row = conn.execute('SELECT start_date, end_date FROM review_periods ORDER BY id DESC LIMIT 1').fetchone()
+    conn.close()
+    if row:
+        return row['start_date'], row['end_date'], False
+    return None, None, False
 
 
 # The tabs at the top of the orders page, in order: (filter name, label)
 ORDER_FILTERS = [
     ('all', 'All Orders'),
+    ('awaiting_delivery', 'Awaiting Delivery'),
     ('awaiting', 'Awaiting Review'),
     ('overdue', 'Overdue'),
     ('due_soon', 'Due Soon'),
@@ -668,11 +754,27 @@ def init_db():
         'image_url': 'TEXT',
         # Date the picture catch-up looked for a picture and found none (v2.3)
         'image_checked': 'TEXT',
+        # Delivery tracking (v2.4): the date an order arrived, and whether it's
+        # still on its way (1) or has been delivered (0)
+        'date_delivered': 'TEXT',
+        'awaiting_delivery': 'INTEGER NOT NULL DEFAULT 0',
     }
     for column_name, column_type in new_columns.items():
         if column_name not in existing_columns:
             cursor.execute(f'ALTER TABLE orders ADD COLUMN {column_name} {column_type}')
             logging.info(f"Migration: added column '{column_name}' to orders table")
+
+    if 'awaiting_delivery' not in existing_columns:
+        # Delivery tracking is new, so the app doesn't know which orders have
+        # arrived.  Older orders are assumed delivered (date not recorded);
+        # unreviewed orders from the last couple of weeks are marked as
+        # awaiting delivery, to be ticked off as they arrive.
+        cursor.execute(f'''
+            UPDATE orders SET awaiting_delivery = 1
+            WHERE review_date IS NULL
+              AND date_ordered >= date('now', '-{DELIVERY_TRACKING_LOOKBACK_DAYS} days')
+        ''')
+        logging.info(f"Migration: {cursor.rowcount} recent orders marked as awaiting delivery")
 
     # Data tidy-up: prices stored as empty strings should be NULL so they
     # display consistently as 'N/A' rather than confusing the SUM() stats
@@ -706,53 +808,24 @@ init_db()
 threading.Thread(target=backup_loop, daemon=True, name='daily-backup').start()
 
 
-# Helper function to get the current review period from the database
-def get_current_review_period():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT start_date, end_date FROM review_periods ORDER BY id DESC LIMIT 1')
-    row = cursor.fetchone()
-    conn.close()
-
-    if row:
-        start_date = datetime.strptime(row['start_date'], '%Y-%m-%d').strftime('%d/%m/%Y')
-        end_date = datetime.strptime(row['end_date'], '%Y-%m-%d').strftime('%d/%m/%Y')
-        return start_date, end_date
-    else:
-        return None, None
-
-
+# Figures for a fixed review period, used when the period is edited on the
+# dashboard (only before 6 January 2027 - after that the period is rolling)
 @app.route('/get_review_period_stats', methods=['GET'])
 def get_review_period_stats():
     start_date = request.args.get('start_date')
     end_date = request.args.get('end_date')
 
     conn = get_db_connection()
-    cursor = conn.cursor()
-
-    # Query to get items ordered during the review period
-    items_ordered_review_period = cursor.execute('''
-        SELECT COUNT(*) FROM orders WHERE date_ordered BETWEEN ? AND ?
-    ''', (start_date, end_date)).fetchone()[0]
-
-    # Query to get items reviewed during the review period
-    items_reviewed_review_period = cursor.execute('''
-        SELECT COUNT(*) FROM orders WHERE review_date BETWEEN ? AND ?
-    ''', (start_date, end_date)).fetchone()[0]
-
+    ordered, reviewed, percent = review_stats(conn.cursor(), start_date, end_date)
     conn.close()
-
-    # Calculate the review percentage
-    review_percentage = (items_reviewed_review_period / items_ordered_review_period * 100) if items_ordered_review_period > 0 else 0
-    # Same rule as the dashboard: at least 80 items ordered and 90% reviewed
-    meets_requirements = items_ordered_review_period >= 80 and review_percentage >= 90
-    review_percentage_color = "green" if meets_requirements else "red"
+    colour, status_text = review_status(ordered, percent)
 
     return jsonify({
-        'items_ordered_review_period': items_ordered_review_period,
-        'items_reviewed_review_period': items_reviewed_review_period,
-        'review_percentage': f'{review_percentage:.2f}',
-        'review_percentage_color': review_percentage_color
+        'items_ordered_review_period': ordered,
+        'items_reviewed_review_period': reviewed,
+        'review_percentage': f'{percent:.2f}',
+        'review_percentage_color': colour,
+        'review_status': status_text,
     })
 
 
@@ -805,58 +878,29 @@ def index():
     ''')
     sales_current_year = cursor.fetchone()[0] or 0
 
-    # --- Review reminders ---
-    reviews_overdue, reviews_due_soon = review_reminder_counts(cursor)
+    # --- Review reminders and deliveries ---
+    reviews_overdue, reviews_due_soon, awaiting_delivery = review_reminder_counts(cursor)
 
-    # Fetch the statistics for the current review period
-    review_period = get_current_review_period()
-    if review_period:
-        review_start, review_end = review_period
-        try:
-            # Convert the dates from DD/MM/YYYY to YYYY-MM-DD for SQL query
-            review_start_formatted = datetime.strptime(review_start, '%d/%m/%Y').strftime('%Y-%m-%d')
-            review_end_formatted = datetime.strptime(review_end, '%d/%m/%Y').strftime('%Y-%m-%d')
-        except (TypeError, ValueError):
-            review_start_formatted = None
-            review_end_formatted = None
+    # --- Evaluation period ---
+    period_start, period_end, period_rolling = evaluation_window()
+    if period_start and period_end:
+        items_ordered_review_period, items_reviewed_review_period, review_percentage = \
+            review_stats(cursor, period_start, period_end)
     else:
-        review_start_formatted = None
-        review_end_formatted = None
-        review_start = None
-        review_end = None
+        items_ordered_review_period = items_reviewed_review_period = 0
+        review_percentage = 0.0
+    review_percentage_color, review_status_text = review_status(items_ordered_review_period, review_percentage)
 
-    # Query to get the number of items ordered during the current review period
-    if review_start_formatted and review_end_formatted:
-        cursor.execute('''
-            SELECT COUNT(*) FROM orders
-            WHERE date_ordered BETWEEN ? AND ?
-        ''', (review_start_formatted, review_end_formatted))
-        items_ordered_review_period = cursor.fetchone()[0] or 0
-
-        # Query to get the number of reviewed items during the current review period
-        cursor.execute('''
-            SELECT COUNT(*) FROM orders
-            WHERE review_date IS NOT NULL
-            AND review_date BETWEEN ? AND ?
-        ''', (review_start_formatted, review_end_formatted))
-        items_reviewed_review_period = cursor.fetchone()[0] or 0
+    # The last 90 days, which Amazon's account warnings look at
+    today = vine_today()
+    recent_ordered, recent_reviewed, recent_percent = review_stats(
+        cursor, (today - timedelta(days=RECENT_PERIOD_DAYS - 1)).isoformat(), today.isoformat())
+    if recent_ordered == 0:
+        recent_colour = 'inherit'
     else:
-        items_ordered_review_period = 0
-        items_reviewed_review_period = 0
+        recent_colour = 'green' if recent_percent >= minimum_review_percent() else 'red'
 
     conn.close()
-
-    # Calculate review percentage
-    if items_ordered_review_period > 0:
-        review_percentage = (items_reviewed_review_period / items_ordered_review_period) * 100
-    else:
-        review_percentage = 0
-
-    # Apply the 80-item and 90% review requirement logic
-    meets_requirements = items_ordered_review_period >= 80 and review_percentage >= 90
-
-    # Determine the colour for review percentage (green if meets requirements, red if not)
-    review_percentage_color = "green" if meets_requirements else "red"
 
     # Values passed in the address bar by the browser button, used to
     # pre-fill the 'Add a New Order' form
@@ -891,12 +935,23 @@ def index():
                            total_sales=f"{total_sales:.2f}",
                            net_sales=f"{net_sales:.2f}",
                            sales_current_year=f"{sales_current_year:.2f}",
-                           review_start=review_start or "Not set",
-                           review_end=review_end or "Not set",
+                           awaiting_delivery=awaiting_delivery,
+                           period_rolling=period_rolling,
+                           rolling_days=ROLLING_PERIOD_DAYS,
+                           review_start=datetimeformat(period_start) or "Not set",
+                           review_end=datetimeformat(period_end) or "Not set",
                            items_ordered_review_period=items_ordered_review_period,
                            items_reviewed_review_period=items_reviewed_review_period,
                            review_percentage=f"{review_percentage:.2f}%",
-                           review_percentage_color=review_percentage_color)
+                           review_percentage_color=review_percentage_color,
+                           review_status_text=review_status_text,
+                           recent_days=RECENT_PERIOD_DAYS,
+                           recent_ordered=recent_ordered,
+                           recent_reviewed=recent_reviewed,
+                           recent_percentage=f"{recent_percent:.2f}%",
+                           recent_colour=recent_colour,
+                           minimum_percent=minimum_review_percent(),
+                           new_rules_start=f"{VINE_2027_RULES_START.day} {VINE_2027_RULES_START:%B %Y}")
 
 
 # Add a new order
@@ -926,8 +981,9 @@ def add_order():
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('''
-        INSERT INTO orders (url, description, price, date_ordered, review_due_date, review_date, image_url)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO orders (url, description, price, date_ordered, review_due_date, review_date, image_url,
+                            awaiting_delivery)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
     ''', (url, description, price, date_ordered, review_due_date, review_date, image_url))
     conn.commit()
     conn.close()
@@ -988,7 +1044,8 @@ def orders():
         cursor.execute(
             f'''
             SELECT id, description, price, date_ordered, review_date,
-                   date_sold, sale_price, sale_platform, image_url
+                   date_sold, sale_price, sale_platform, image_url,
+                   date_delivered, awaiting_delivery
             FROM orders
             {where_sql}
             ORDER BY {order_by}
@@ -1015,19 +1072,19 @@ def orders():
         where_sql = 'WHERE review_date <= ?' + search_sql
         total_items, orders = count_and_fetch(where_sql, [six_months_ago] + search_params)
 
-    elif filter_type == 'overdue':
-        # Not reviewed and past the due date - oldest (most overdue) first
-        overdue_before, _ = review_due_cutoffs()
-        where_sql = 'WHERE review_date IS NULL AND date_ordered < ?' + search_sql
-        total_items, orders = count_and_fetch(where_sql, [overdue_before] + search_params,
-                                              order_by='date_ordered ASC')
+    elif filter_type in ('overdue', 'due_soon'):
+        # Not reviewed and past the due date, or due within the next few days -
+        # most urgent first
+        (overdue_sql, overdue_params), (due_soon_sql, due_soon_params) = review_due_conditions()
+        condition, params = (overdue_sql, overdue_params) if filter_type == 'overdue' else (due_soon_sql, due_soon_params)
+        where_sql = f'WHERE {condition}' + search_sql
+        total_items, orders = count_and_fetch(where_sql, params + search_params,
+                                              order_by=f'{DUE_DATE_SQL} ASC')
 
-    elif filter_type == 'due_soon':
-        # Not reviewed and due within the next few days - soonest first
-        overdue_before, due_soon_before = review_due_cutoffs()
-        where_sql = 'WHERE review_date IS NULL AND date_ordered >= ? AND date_ordered <= ?' + search_sql
-        total_items, orders = count_and_fetch(where_sql, [overdue_before, due_soon_before] + search_params,
-                                              order_by='date_ordered ASC')
+    elif filter_type == 'awaiting_delivery':
+        # Still on their way - oldest orders first
+        where_sql = 'WHERE awaiting_delivery = 1' + search_sql
+        total_items, orders = count_and_fetch(where_sql, search_params, order_by='date_ordered ASC')
 
     elif filter_type == 'sold':
         # Sold items, most recent sale first
@@ -1040,9 +1097,10 @@ def orders():
 
     total_pages = (total_items + per_page - 1) // per_page if total_items else 1
 
-    # Tabs for the top of the page, with counts on the review reminder tabs
-    overdue_count, due_soon_count = review_reminder_counts(cursor)
-    badges = {'overdue': (overdue_count, 'overdue'), 'due_soon': (due_soon_count, 'due-soon')}
+    # Tabs for the top of the page, with counts on the reminder and delivery tabs
+    overdue_count, due_soon_count, awaiting_count = review_reminder_counts(cursor)
+    badges = {'overdue': (overdue_count, 'overdue'), 'due_soon': (due_soon_count, 'due-soon'),
+              'awaiting_delivery': (awaiting_count, 'delivery')}
     filter_tabs = [
         {'key': key, 'label': label,
          'badge': badges.get(key, (0, ''))[0], 'badge_kind': badges.get(key, (0, ''))[1]}
@@ -1064,10 +1122,12 @@ def orders():
         else:
             formatted_sale_price = "N/A"
 
-        due_date, review_status = review_due_info(order['date_ordered'], order['review_date'])
+        due_date, review_status = review_due_info(order['date_ordered'], order['review_date'],
+                                                  order['date_delivered'])
 
         formatted_order = {
             'id': order['id'],
+            'awaiting_delivery': bool(order['awaiting_delivery']),
             'review_due': due_date.strftime('%d/%m/%Y') if due_date else None,
             'review_status': review_status,
             'description': order['description'],
@@ -1142,7 +1202,8 @@ def view_order(order_id):
         review_date = datetime.strptime(order['review_date'], '%Y-%m-%d').strftime('%d/%m/%Y') if order['review_date'] else 'Not reviewed yet'
     else:
         # The review is due REVIEW_DUE_DAYS after the order date
-        due_date, review_status = review_due_info(order['date_ordered'], order['review_date'])
+        due_date, review_status = review_due_info(order['date_ordered'], order['review_date'],
+                                                  order['date_delivered'])
         review_due_date = due_date.strftime('%d/%m/%Y') if due_date else 'Unknown'
         days_left = (due_date - datetime.now().date()).days if due_date else None
         if review_status == 'overdue':
@@ -1165,7 +1226,9 @@ def view_order(order_id):
                            platforms=platforms,
                            picture_message=request.args.get('picture_message'),
                            picture_error=request.args.get('picture_error'),
-                           today=datetime.now().strftime('%Y-%m-%d'))
+                           new_vine_rules=new_vine_rules(),
+                           new_rules_start=f"{VINE_2027_RULES_START.day} {VINE_2027_RULES_START:%B %Y}",
+                           today=vine_today().isoformat())
 
 
 # Edit an order's description, URL and order date
@@ -1269,6 +1332,53 @@ def fetch_image(order_id):
 def remove_image(order_id):
     conn = get_db_connection()
     conn.execute('UPDATE orders SET image_url = NULL WHERE id = ?', (order_id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('view_order', order_id=order_id))
+
+
+# Mark an order as delivered (from the order page, or the Delivered button on
+# the orders list, which sends ajax=1 and gets a JSON reply)
+@app.route('/orders/<int:order_id>/delivered', methods=['POST'])
+def mark_delivered(order_id):
+    wants_json = request.form.get('ajax') == '1'
+
+    def reply(error=None, status=200):
+        if wants_json:
+            return jsonify({'success': error is None, 'error': error}), status
+        if error:
+            return f"Error: {error}", status
+        return redirect(url_for('view_order', order_id=order_id))
+
+    date_delivered = request.form.get('date_delivered', '').strip() or vine_today().isoformat()
+    try:
+        delivered = datetime.strptime(date_delivered, '%Y-%m-%d').date()
+    except ValueError:
+        return reply("A valid delivery date is required.", 400)
+    if delivered > vine_today():
+        return reply("The delivery date can't be in the future.", 400)
+
+    conn = get_db_connection()
+    order = conn.execute('SELECT date_ordered FROM orders WHERE id = ?', (order_id,)).fetchone()
+    if order is None:
+        conn.close()
+        return reply("Order not found.", 404)
+    if order['date_ordered'] and date_delivered < order['date_ordered']:
+        conn.close()
+        return reply("The delivery date can't be before the order date.", 400)
+
+    conn.execute('UPDATE orders SET date_delivered = ?, awaiting_delivery = 0 WHERE id = ?',
+                 (date_delivered, order_id))
+    conn.commit()
+    conn.close()
+    return reply()
+
+
+# Undo 'Mark as Delivered' (the order goes back to awaiting delivery)
+@app.route('/orders/<int:order_id>/not_delivered', methods=['POST'])
+def mark_not_delivered(order_id):
+    conn = get_db_connection()
+    conn.execute('UPDATE orders SET date_delivered = NULL, awaiting_delivery = 1 WHERE id = ?', (order_id,))
     conn.commit()
     conn.close()
     return redirect(url_for('view_order', order_id=order_id))
@@ -1634,7 +1744,7 @@ def export_orders_csv():
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('''
-        SELECT description, url, price, date_ordered, review_date,
+        SELECT description, url, price, date_ordered, date_delivered, review_date,
                date_sold, sale_platform, sale_price, sale_fees, image_url
         FROM orders
         ORDER BY date_ordered
@@ -1643,7 +1753,7 @@ def export_orders_csv():
     conn.close()
 
     return csv_response(
-        ['description', 'url', 'price', 'date_ordered', 'review_date',
+        ['description', 'url', 'price', 'date_ordered', 'date_delivered', 'review_date',
          'date_sold', 'sale_platform', 'sale_price', 'sale_fees', 'image_url'],
         rows,
         'vine_orders.csv'

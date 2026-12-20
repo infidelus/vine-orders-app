@@ -2,12 +2,13 @@
 
 A self-hosted web app to track your Amazon Vine orders, reviews and sales.
 
-This Flask application was originally written almost entirely by ChatGPT. Other than fixing obvious mistakes I noticed it make, my only input was telling it what I wanted, liked and didn't like, a little bit of CSS and HTML and a lot of beta testing and banging my head on the table because, while ChatGPT is actually quite clever, it's also exceptionally stupid sometimes and has the memory retention of a fish! Version 2.0 added sales tracking and a general tidy-up, version 2.1 added a statistics page with charts and CSV exports, this time with help from Anthropic's Claude, and version 2.2 brought a much more reliable way of adding orders (including a browser button), product pictures, review reminders, optional backups and a Docker Compose file, and version 2.3 added a Picture Catch-up to fill in pictures for older orders in the background.
+This Flask application was originally written almost entirely by ChatGPT. Other than fixing obvious mistakes I noticed it make, my only input was telling it what I wanted, liked and didn't like, a little bit of CSS and HTML and a lot of beta testing and banging my head on the table because, while ChatGPT is actually quite clever, it's also exceptionally stupid sometimes and has the memory retention of a fish! Version 2.0 added sales tracking and a general tidy-up, version 2.1 added a statistics page with charts and CSV exports, this time with help from Anthropic's Claude, and version 2.2 brought a much more reliable way of adding orders (including a browser button), product pictures, review reminders, optional backups and a Docker Compose file, version 2.3 added a Picture Catch-up to fill in pictures for older orders in the background, and version 2.4 brought the app into line with Amazon Vine's January 2027 changes (a rolling evaluation period, the 80% minimum and delivery tracking).
 
 ## Features
 
 - **Dashboard** with statistics: total orders, total value, items ordered this year and their value
-- **Review period tracking** - set your six-month evaluation period and see items ordered, items reviewed and your review percentage at a glance (green when you're meeting the 80-item / 90% requirements, red when you're not)
+- **Evaluation period tracking** - items ordered, items reviewed and your review percentage over Amazon's rolling 180-day evaluation period (from 6 January 2027; a fixed period you set before that), plus the last 90 days. Green when you're meeting the Gold requirements (80 orders and 90% reviewed), amber when you're above the minimum (80% from 6 January 2027, 60% before) and red when you're below it
+- **Delivery tracking** - mark orders as delivered, with an Awaiting Delivery list and a warning if you write a review for something that hasn't arrived, as Amazon now checks items have been delivered before they're reviewed
 - **Add orders** by pasting the Amazon URL - the description and price are looked up automatically, with a one-click browser button as a more reliable alternative and a warning if you've already got the item
 - **Review management** - write reviews in Markdown with a built-in editor, track review dates and due dates
 - **Review reminders** - the dashboard shows how many reviews are overdue or due in the next 7 days, overdue and due-soon orders are highlighted in the orders list, and there are filters for each
@@ -109,9 +110,19 @@ If Amazon starts showing its "are you a robot?" page, the catch-up waits (10 min
 
 If you set up the browser button before version 2.2, drag it to your bookmarks bar again, as the new version also sends the picture.
 
+## Amazon Vine's January 2027 Changes
+
+From 6 January 2027 Amazon changed three things, and the app follows them automatically from that date:
+
+- **Rolling evaluation period** - instead of a fixed review period, Amazon looks at your most recent 180 days, moving forward each day. The dashboard shows your orders, reviews and review percentage for the last 180 days (before 6 January it shows the fixed period you set, which you can still edit).
+- **Higher minimum** - you need to review at least 80% of your orders (up from 60%) or your account may be placed under review. The review percentage shows green when you're meeting the Gold requirements, amber when you're above the minimum but not Gold (with what Gold still needs), and red when you're below the minimum. There's also a figure for the last 90 days, as Amazon's account warnings look at roughly your last 3 months.
+- **Delivery verification** - a review submitted before an item is delivered gets a warning, and a second one closes your Vine account. New orders start as *awaiting delivery*: tick them off with the 'Delivered' button on the orders page's Awaiting Delivery tab, or 'Mark as Delivered' on the order's page (where you can also change the date). If you write a review in the app for something not marked as delivered, it warns you and asks before saving.
+
+When you first update, orders already in the app are treated as delivered (date not recorded), except unreviewed orders from the last 14 days, which go in the Awaiting Delivery list for you to tick off.
+
 ## Review Reminders
 
-Vine asks for a review within 30 days of ordering. The dashboard has two boxes showing how many unreviewed items are overdue and how many fall due in the next 7 days; click either to see the items. In the orders list, overdue items are highlighted in red and those due soon in amber, with a Review Due column, and the 'Overdue Reviews' and 'Reviews Due Soon' filters list them oldest first so the most urgent are at the top. Each order's page also says how many days are left (or how overdue it is).
+Vine asks for a review within 30 days of receiving an item, so the due date counts from the delivery date once you've marked an order as delivered (and from the order date until then). The dashboard has two boxes showing how many unreviewed items are overdue and how many fall due in the next 7 days; click either to see the items. In the orders list, overdue items are highlighted in red and those due soon in amber, with a Review Due column, and the 'Overdue Reviews' and 'Reviews Due Soon' filters list them oldest first so the most urgent are at the top. Each order's page also says how many days are left (or how overdue it is).
 
 ## Sales Tracking
 

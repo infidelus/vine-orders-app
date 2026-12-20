@@ -1583,3 +1583,58 @@ body {
 #catchup-skip {
     margin-left: 8px;
 }
+
+/* --- Amazon Vine's 2027 rules: dashboard notes --- */
+.review-status {
+    display: block;
+    margin-top: 6px;
+    font-size: 13px;
+    opacity: 0.85;
+}
+
+.rules-note {
+    margin: 8px 0 0;
+    font-size: 13px;
+    opacity: 0.85;
+}
+
+/* --- Delivery tracking --- */
+.not-delivered {
+    color: #d35400;
+    font-weight: bold;
+}
+
+.dark-mode .not-delivered {
+    color: #ffb366;
+}
+
+.not-delivered-note {
+    display: block;
+    font-size: 12px;
+    opacity: 0.8;
+}
+
+.delivery-form {
+    margin-bottom: 15px;
+}
+
+.delivery-form label {
+    margin-right: 6px;
+}
+
+.delivery-warning {
+    margin-bottom: 10px;
+}
+
+.delivered-button {
+    margin-right: 4px;
+}
+
+.orders-table tr.row-done td {
+    opacity: 0.55;
+}
+
+/* Count badge on the Awaiting Delivery tab */
+.tab-badge-delivery {
+    background-color: #456EBA;
+}
